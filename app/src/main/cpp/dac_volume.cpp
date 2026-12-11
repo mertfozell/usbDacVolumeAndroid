@@ -1,16 +1,5 @@
 // Reads and sets a USB DAC's own (hardware) playback volume over USB Audio Class requests.
-//
 // Volumes are signed 16-bit values in 1/256 dB, as the USB Audio spec defines them.
-//
-// The volume requests are addressed to the Audio Control interface, which the kernel's
-// audio driver owns, and usbfs refuses interface requests unless we claim the interface.
-// Two ways round that:
-//
-//  1. "Direct": send the same class requests with the *device* as recipient. usbfs doesn't
-//     police device-recipient requests, and many DACs (Apple's included, we hope) only look
-//     at wIndex to route them. Nothing is detached, so audio keeps playing.
-//  2. "Detach": detach the kernel driver, claim the interface, send the requests, then
-//     re-attach the driver (see run()). Sound drops out for about a second.
 
 #include <jni.h>
 #include <android/log.h>
@@ -35,13 +24,15 @@ constexpr uint8_t REQ_IN_INTERFACE = 0xA1;   // device-to-host | class | interfa
 constexpr uint8_t REQ_OUT_DEVICE = 0x20;     // host-to-device | class | device
 constexpr uint8_t REQ_IN_DEVICE = 0xA0;      // device-to-host | class | device
 
-// Set per operation by run(); DacVolume.java serializes calls.
 uint8_t REQ_OUT = REQ_OUT_INTERFACE;
 uint8_t REQ_IN = REQ_IN_INTERFACE;
 constexpr unsigned TIMEOUT_MS = 500;
 constexpr uint8_t NOT_AUDIO = 0xFF;
 
-// Result codes; DacVolume.java mirrors these.
+// Virtual UI range mapped linearly onto DACs with non-standard raw ranges (e.g. -128..-127 dB).
+constexpr int UI_MIN = -60 * 256;
+constexpr int UI_MAX = 0;
+
 enum Status {
     OK = 0,
     ERR_OPEN = -1,
@@ -55,7 +46,6 @@ enum Status {
 bool ensureLibusb() {
     static bool ready = false;
     if (ready) return true;
-    // Android apps can't enumerate USB; we only ever wrap fds that UsbManager hands us.
     libusb_set_option(nullptr, LIBUSB_OPTION_NO_DEVICE_DISCOVERY);
     ready = libusb_init(nullptr) == 0;
     return ready;
@@ -72,8 +62,6 @@ void logHex(int iface, int protocol, const unsigned char *p, int n) {
          n, s.c_str());
 }
 
-// BADD devices don't describe their channel count; like Linux, infer it from the playback
-// endpoint's wMaxPacketSize, which the BADD spec fixes per format.
 bool baddPlaybackIsMono(const libusb_config_descriptor *config) {
     for (int i = 0; i < config->bNumInterfaces; i++) {
         const libusb_interface &intf = config->interface[i];
@@ -88,7 +76,7 @@ bool baddPlaybackIsMono(const libusb_config_descriptor *config) {
             }
         }
     }
-    return false;  // assume stereo; a mono device just rejects channel 2
+    return false;
 }
 
 uac::VolumeTarget findTarget(libusb_device *dev) {
@@ -117,7 +105,6 @@ uac::VolumeTarget findTarget(libusb_device *dev) {
     return result;
 }
 
-// Interface numbers of all USB Audio interfaces (control and streaming), control first.
 std::vector<uint8_t> audioInterfaces(libusb_device *dev) {
     std::vector<uint8_t> control, streaming;
     libusb_config_descriptor *config = nullptr;
@@ -159,8 +146,7 @@ bool setCur(libusb_device_handle *h, const uac::VolumeTarget &t, uint8_t ch, int
 
 bool getRange(libusb_device_handle *h, const uac::VolumeTarget &t, uint8_t ch, int &mn, int &mx,
               int &res) {
-    if (t.uacVersion >= 2) {  // UAC3 uses the same CUR/RANGE layout as UAC2
-        // RANGE: wNumSubRanges, then {wMIN, wMAX, wRES} per subrange.
+    if (t.uacVersion >= 2) {
         uint8_t hdr[2];
         if (libusb_control_transfer(h, REQ_IN, 0x02, wValue(ch), wIndex(t), hdr, 2, TIMEOUT_MS) != 2)
             return false;
@@ -171,7 +157,6 @@ bool getRange(libusb_device_handle *h, const uac::VolumeTarget &t, uint8_t ch, i
         if (got < 8) return false;
         n = std::min(n, (got - 2) / 6);
         auto at = [&](int off) { return int(int16_t(buf[off] | (buf[off + 1] << 8))); };
-        // Use the overall span; real DACs' subranges are contiguous.
         mn = at(2);
         res = std::max(1, std::abs(at(6)));
         mx = at(2 + 6 * (n - 1) + 2);
@@ -184,36 +169,52 @@ bool getRange(libusb_device_handle *h, const uac::VolumeTarget &t, uint8_t ch, i
     return mn < mx;
 }
 
-// Reads the range, optionally sets `target` (clamped to the range and snapped to its step) on
-// every volume channel, and reads back the current value.
-// out = {status, min, max, step, current}, volumes in 1/256 dB.
 void transact(libusb_device_handle *h, const uac::VolumeTarget &t, bool write, int target,
-              jint out[5], bool allowFallback) {
+              jint out[5]) {
     int mn = 0, mx = 0, res = 0, cur = 0;
-    bool rangeOk = getRange(h, t, t.channels[0], mn, mx, res) && mx >= -30 * 256;
-    if (!rangeOk) {
-        if (!allowFallback) {
-            out[0] = ERR_READ_RANGE;
-            return;
-        }
-        mn = -60 * 256;
-        mx = 0;
-        res = 256;
+    if (!getRange(h, t, t.channels[0], mn, mx, res)) {
+        out[0] = ERR_READ_RANGE;
+        return;
     }
+
+    const bool quirkyRange = (mx < -30 * 256) && (mx > mn);
+    int step = res;
+    if (quirkyRange && step > std::max(1, (mx - mn) / 4)) {
+        step = 1;
+    }
+
     out[0] = OK;
-    int v = mx;
+    int rawWrite = mx;
     if (write) {
-        v = std::clamp(target, mn, mx);
-        v = std::clamp(mn + int(std::lround(double(v - mn) / res)) * res, mn, mx);
+        if (quirkyRange) {
+            int clampedTarget = std::clamp(target, UI_MIN, UI_MAX);
+            double frac = double(clampedTarget - UI_MIN) / double(UI_MAX - UI_MIN);
+            rawWrite = mn + int(std::lround(frac * double(mx - mn)));
+            rawWrite = std::clamp(mn + int(std::lround(double(rawWrite - mn) / step)) * step, mn, mx);
+        } else {
+            rawWrite = std::clamp(target, mn, mx);
+            rawWrite = std::clamp(mn + int(std::lround(double(rawWrite - mn) / step)) * step, mn, mx);
+        }
         for (uint8_t ch : t.channels)
-            if (!setCur(h, t, ch, v)) out[0] = ERR_WRITE;
+            if (!setCur(h, t, ch, rawWrite)) out[0] = ERR_WRITE;
     }
-    if (!getCur(h, t, t.channels[0], cur)) cur = v;
-    out[1] = mn;
-    out[2] = mx;
-    out[3] = res;
-    out[4] = cur;
-    LOGI("range %d..%d step %d, now %d (1/256 dB)", mn, mx, res, cur);
+
+    if (!getCur(h, t, t.channels[0], cur)) cur = rawWrite;
+
+    if (quirkyRange) {
+        double fracCur = double(cur - mn) / double(mx - mn);
+        int mappedCur = UI_MIN + int(std::lround(std::clamp(fracCur, 0.0, 1.0) * double(UI_MAX - UI_MIN)));
+        out[1] = UI_MIN;
+        out[2] = UI_MAX;
+        out[3] = 256;
+        out[4] = mappedCur;
+    } else {
+        out[1] = mn;
+        out[2] = mx;
+        out[3] = step;
+        out[4] = cur;
+    }
+    LOGI("raw %d..%d step %d cur %d -> ui %d..%d cur %d", mn, mx, step, cur, out[1], out[2], out[4]);
 }
 
 void run(int fd, bool write, int target, jint out[5]) {
@@ -237,11 +238,10 @@ void run(int fd, bool write, int target, jint out[5]) {
     // 1. Direct, without touching the kernel driver.
     REQ_IN = REQ_IN_DEVICE;
     REQ_OUT = REQ_OUT_DEVICE;
-    transact(h, t, write, target, out, false);
+    transact(h, t, write, target, out);
     REQ_IN = REQ_IN_INTERFACE;
     REQ_OUT = REQ_OUT_INTERFACE;
-    bool directWorked = out[0] == OK && (!write || std::abs(out[4] - target) <= out[3] ||
-                                         out[4] == out[1] || out[4] == out[2]);
+    bool directWorked = out[0] == OK && (!write || std::abs(out[4] - target) <= std::max<int>(out[3], 512));
     LOGI("direct (device-recipient) requests: %s (status %d)", directWorked ? "worked" : "failed",
          out[0]);
     if (directWorked) {
@@ -259,16 +259,16 @@ void run(int fd, bool write, int target, jint out[5]) {
     if (claimed != 0) {
         out[0] = ERR_CLAIM;
     } else {
-        transact(h, t, write, target, out, true);
+        transact(h, t, write, target, out);
         libusb_release_interface(h, t.interfaceNumber);
     }
     int r = libusb_attach_kernel_driver(h, t.interfaceNumber);
     LOGI("re-attach interface %d: %s", t.interfaceNumber, libusb_error_name(r));
     if (r != 0 && r != LIBUSB_ERROR_NOT_FOUND) {
-        libusb_reset_device(h);  // last resort to get the driver back
+        libusb_reset_device(h);
         LOGI("fell back to a device reset");
     }
-    libusb_close(h);  // leaves the fd open; it belongs to the UsbDeviceConnection
+    libusb_close(h);
 }
 
 jintArray call(JNIEnv *env, int fd, bool write, int target) {
