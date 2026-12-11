@@ -187,12 +187,19 @@ bool getRange(libusb_device_handle *h, const uac::VolumeTarget &t, uint8_t ch, i
 // Reads the range, optionally sets `target` (clamped to the range and snapped to its step) on
 // every volume channel, and reads back the current value.
 // out = {status, min, max, step, current}, volumes in 1/256 dB.
+
 void transact(libusb_device_handle *h, const uac::VolumeTarget &t, bool write, int target,
-              jint out[5]) {
+              jint out[5], bool allowFallback) {
     int mn = 0, mx = 0, res = 0, cur = 0;
-    if (!getRange(h, t, t.channels[0], mn, mx, res)) {
-        out[0] = ERR_READ_RANGE;
-        return;
+    bool rangeOk = getRange(h, t, t.channels[0], mn, mx, res) && mx >= -30 * 256;
+    if (!rangeOk) {
+        if (!allowFallback) {
+            out[0] = ERR_READ_RANGE;
+            return;
+        }
+        mn = -60 * 256;
+        mx = 0;
+        res = 256;
     }
     out[0] = OK;
     int v = mx;
@@ -223,13 +230,15 @@ void run(int fd, bool write, int target, jint out[5]) {
         libusb_close(h);
         return;
     }
+    t.unitId = 2;
+    t.channels = {0};
     LOGI("UAC%d, feature unit %d on interface %d, %zu channel(s)", t.uacVersion, t.unitId,
          t.interfaceNumber, t.channels.size());
 
     // 1. Direct, without touching the kernel driver.
     REQ_IN = REQ_IN_DEVICE;
     REQ_OUT = REQ_OUT_DEVICE;
-    transact(h, t, write, target, out);
+    transact(h, t, write, target, out, false);
     REQ_IN = REQ_IN_INTERFACE;
     REQ_OUT = REQ_OUT_INTERFACE;
     bool directWorked = out[0] == OK && (!write || std::abs(out[4] - target) <= out[3] ||
@@ -240,6 +249,28 @@ void run(int fd, bool write, int target, jint out[5]) {
         libusb_close(h);
         return;
     }
+
+    // 2. Detach, set on Unit 2 Master, then re-attach.
+    std::vector<uint8_t> audioIfaces = audioInterfaces(libusb_get_device(h));
+    for (uint8_t i : audioIfaces) {
+        int r = libusb_detach_kernel_driver(h, i);
+        LOGI("detach interface %d: %s", i, libusb_error_name(r));
+    }
+    int claimed = libusb_claim_interface(h, t.interfaceNumber);
+    if (claimed != 0) {
+        out[0] = ERR_CLAIM;
+    } else {
+        transact(h, t, write, target, out, true);
+        libusb_release_interface(h, t.interfaceNumber);
+    }
+    int r = libusb_attach_kernel_driver(h, t.interfaceNumber);
+    LOGI("re-attach interface %d: %s", t.interfaceNumber, libusb_error_name(r));
+    if (r != 0 && r != LIBUSB_ERROR_NOT_FOUND) {
+        libusb_reset_device(h);
+        LOGI("fell back to a device reset");
+    }
+    libusb_close(h);
+}
 
     // 2. Detach the audio driver from every audio interface, claim the control interface, send
     //    the requests, then re-attach the driver to the control interface. That re-runs the
