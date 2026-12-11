@@ -249,7 +249,7 @@ void run(int fd, bool write, int target, jint out[5]) {
         return;
     }
 
-    // 2. Detach, set on Unit 2 Master, then re-attach.
+    // 2. Detach, set on Unit 2 Master, re-attach all audio interfaces, then soft-reset.
     std::vector<uint8_t> audioIfaces = audioInterfaces(libusb_get_device(h));
     for (uint8_t i : audioIfaces) {
         int r = libusb_detach_kernel_driver(h, i);
@@ -262,12 +262,12 @@ void run(int fd, bool write, int target, jint out[5]) {
         transact(h, t, write, target, out);
         libusb_release_interface(h, t.interfaceNumber);
     }
-    int r = libusb_attach_kernel_driver(h, t.interfaceNumber);
-    LOGI("re-attach interface %d: %s", t.interfaceNumber, libusb_error_name(r));
-    if (r != 0 && r != LIBUSB_ERROR_NOT_FOUND) {
-        libusb_reset_device(h);
-        LOGI("fell back to a device reset");
+    for (uint8_t i : audioIfaces) {
+        int r = libusb_attach_kernel_driver(h, i);
+        LOGI("re-attach interface %d: %s", i, libusb_error_name(r));
     }
+    int rr = libusb_reset_device(h);
+    LOGI("reset device: %s", libusb_error_name(rr));
     libusb_close(h);
 }
 
